@@ -209,7 +209,7 @@
     alerts: store.get(KEYS.alerts, []).map(normAlert).filter(Boolean),
     buys: store.get(KEYS.buys, []).map(normBuy).filter(Boolean),
     settings: normSettings(store.get(KEYS.settings, null)),
-    tf: store.get(KEYS.tf, "1h"),
+    tf: store.get(KEYS.tf, "tick"),
     histUnit: store.get(KEYS.histUnit, "oz"),
     histRows: 24,
     online: true,
@@ -219,7 +219,7 @@
     push: store.get(KEYS.push, null), // { server, id, token }
     pushServer: store.get(KEYS.config, {})?.pushServer || "",
   };
-  if (!["1s", "1m", "5m", "15m", "1h", "4h", "1d", "1w"].includes(state.tf)) state.tf = "1m";
+  if (!["tick", "1s", "1m", "5m", "15m", "1h", "4h", "1d", "1w"].includes(state.tf)) state.tf = "tick";
 
   const saveSettings = () => store.set(KEYS.settings, state.settings);
   const saveAlerts = () => store.set(KEYS.alerts, state.alerts);
@@ -414,6 +414,9 @@
     kl: Object.fromEntries(Object.entries(store.get(KEYS.kl, {})).filter(([k, v]) => LIVE_TF[k] && Array.isArray(v))),
     klAt: {},
     klFailed: false,
+    trades: [], // XAUT trades: { t (ms), p, q, buy }
+    tradesAt: 0,
+    tradesFailed: false,
     renderTimer: null,
     lastSlow: 0,
     lastSave: 0,
@@ -482,7 +485,7 @@
     ws.onmessage = (e) => {
       try {
         const d = JSON.parse(e.data)?.data;
-        if (d?.e === "trade") onTrade(d.s, Number(d.p), Number(d.T));
+        if (d?.e === "trade") onTrade(d.s, Number(d.p), Number(d.T), Number(d.q), d.m === false);
       } catch {
         /* ignore malformed frames */
       }
@@ -510,10 +513,13 @@
     live.open = false;
   }
 
-  function onTrade(sym, p, t) {
+  function onTrade(sym, p, t, q = 0, buy = true) {
     if (!TOKENS.includes(sym) || !(p > 0) || !(t > 0)) return;
     live.px[sym] = { p, t };
     if (sym === KLINE_SYMBOL) {
+      const last = live.trades[live.trades.length - 1];
+      if (!last || t >= last.t) live.trades.push({ t, p, q, buy });
+      if (live.trades.length > 800) live.trades.splice(0, live.trades.length - 600);
       for (const [tf, arr] of Object.entries(live.kl)) {
         if (!arr.length) continue;
         const sec = LIVE_TF[tf].sec;
@@ -554,7 +560,7 @@
           live.lastSave = now;
           store.set(KEYS.last, state.last);
         }
-      } else if (LIVE_TF[state.tf]) {
+      } else if (LIVE_TF[state.tf] || state.tf === "tick") {
         renderChart();
         renderHistoryTable();
       }
@@ -583,6 +589,174 @@
       renderChart();
       renderHistoryTable();
     }
+  }
+
+  /** Backfill the most recent trades so the live chart opens populated. */
+  async function fetchTrades(force = false) {
+    if (!force && live.trades.length > 50 && Date.now() - live.tradesAt < 60_000) return;
+    try {
+      const rows = await getJSON(`${BINANCE_REST}/trades?symbol=${KLINE_SYMBOL}&limit=500`, { timeout: 10_000, retries: 1 });
+      const hist = rows.map((r) => ({ t: Number(r.time), p: Number(r.price), q: Number(r.qty), buy: r.isBuyerMaker === false })).filter((r) => r.p > 0 && r.t > 0);
+      const lastHist = hist.length ? hist[hist.length - 1].t : 0;
+      live.trades = [...hist, ...live.trades.filter((x) => x.t > lastHist)];
+      live.tradesAt = Date.now();
+      live.tradesFailed = false;
+      if (hist.length && !fresh(live.px[KLINE_SYMBOL], 120_000)) live.px[KLINE_SYMBOL] = { p: hist[hist.length - 1].p, t: lastHist };
+    } catch {
+      live.tradesFailed = true;
+    }
+    if (state.tf === "tick") {
+      renderChart();
+      renderHistoryTable();
+    }
+  }
+
+  function agoText(ms) {
+    const s = Math.max(0, Math.round(ms / 1000));
+    if (s < 60) return `منذ ${s} ث`;
+    const m = Math.floor(s / 60);
+    return m < 60 ? `منذ ${m} د` : `منذ ${Math.floor(m / 60)} س`;
+  }
+
+  /** Line chart of individual trades — moves with every buy/sell. */
+  function renderTickChart() {
+    const box = $("#chart");
+    const f = live.factor[KLINE_SYMBOL] || 1;
+    const tr = live.trades.slice(-300);
+    box.replaceChildren();
+    $("#chart-stats").replaceChildren();
+    $("#chart-source").textContent = sourceNote("tick");
+    if (tr.length < 2) {
+      box.append(h("div", { class: "empty" }, live.tradesFailed && !live.open ? "البث المباشر غير متاح الآن" : "بانتظار الصفقات…"));
+      $("#chart-range").textContent = "";
+      return;
+    }
+    const W = Math.max(box.clientWidth, 280);
+    const H = box.clientHeight || 220;
+    const pad = { l: 4, r: 56, t: 10, b: 22 };
+    const t0 = tr[0].t;
+    const t1 = Math.max(tr[tr.length - 1].t, t0 + 1);
+    const ps = tr.map((x) => x.p * f);
+    let lo = Math.min(...ps);
+    let hi = Math.max(...ps);
+    const span = hi - lo || hi * 0.0005;
+    lo -= span * 0.08;
+    hi += span * 0.08;
+    const x = (t) => pad.l + ((t - t0) / (t1 - t0)) * (W - pad.l - pad.r);
+    const y = (p) => pad.t + (1 - (p - lo) / (hi - lo)) * (H - pad.t - pad.b);
+    const root = svg("svg", { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: "none" });
+    const defs = svg("defs", {});
+    const grad = svg("linearGradient", { id: "tg", x1: "0", y1: "0", x2: "0", y2: "1" });
+    grad.append(svg("stop", { offset: "0", "stop-color": "#d4af37", "stop-opacity": "0.32" }), svg("stop", { offset: "1", "stop-color": "#d4af37", "stop-opacity": "0" }));
+    defs.append(grad);
+    root.append(defs);
+    for (let i = 0; i <= 3; i++) {
+      const p = lo + ((hi - lo) * i) / 3;
+      root.append(svg("line", { x1: pad.l, x2: W - pad.r, y1: y(p), y2: y(p), stroke: "#2e2920", "stroke-width": "1" }));
+      const t = svg("text", { x: W - pad.r + 6, y: y(p) + 4, fill: "#a39a86", "font-size": "11" });
+      t.textContent = money(p, 1);
+      root.append(t);
+    }
+    for (let j = 0; j < 3; j++) {
+      const tt = t0 + ((t1 - t0) * (j + 0.5)) / 3;
+      const t = svg("text", { x: x(tt), y: H - 5, fill: "#a39a86", "font-size": "10.5", "text-anchor": "middle" });
+      t.textContent = secFmt.format(new Date(tt));
+      root.append(t);
+    }
+    // step line: price holds until the next trade
+    let d = `M${x(tr[0].t).toFixed(1)},${y(ps[0]).toFixed(1)}`;
+    for (let i = 1; i < tr.length; i++) d += `H${x(tr[i].t).toFixed(1)}V${y(ps[i]).toFixed(1)}`;
+    const nowX = Math.min(x(Math.max(Date.now(), t1)), W - pad.r);
+    d += `H${nowX.toFixed(1)}`;
+    root.append(svg("path", { d: `${d}V${H - pad.b}H${x(t0).toFixed(1)}Z`, fill: "url(#tg)" }));
+    root.append(svg("path", { d, fill: "none", stroke: "#d4af37", "stroke-width": "1.6", "stroke-linejoin": "round" }));
+    tr.slice(-80).forEach((k, i, arr) => {
+      const idx = tr.length - arr.length + i;
+      root.append(svg("circle", { cx: x(k.t), cy: y(ps[idx]), r: i === arr.length - 1 ? "4" : "2.2", fill: k.buy ? "#22c55e" : "#ef4444" }));
+    });
+    const lastP = ps[ps.length - 1];
+    const tagY = Math.min(Math.max(y(lastP), pad.t + 8), H - pad.b - 4);
+    root.append(svg("line", { x1: pad.l, x2: W - pad.r, y1: y(lastP), y2: y(lastP), stroke: "#d4af37", "stroke-width": "1", "stroke-dasharray": "3 3" }));
+    root.append(svg("rect", { x: W - pad.r + 2, y: tagY - 9, width: pad.r - 4, height: 17, rx: "4", fill: "#d4af37" }));
+    const tag = svg("text", { x: W - pad.r + 5, y: tagY + 4, fill: "#1a1405", "font-size": "10.5", "font-weight": "700" });
+    tag.textContent = money(lastP, 1);
+    root.append(tag);
+    const cursor = svg("line", { y1: pad.t, y2: H - pad.b, stroke: "#9c7a1c", "stroke-dasharray": "3 3", visibility: "hidden" });
+    root.append(cursor);
+    box.append(root);
+
+    const tip = $("#chart-tip");
+    const defaultTip = "كل نقطة = صفقة: 🟢 شراء · 🔴 بيع. المس الشارت للتفاصيل";
+    tip.textContent = defaultTip;
+    const scrub = (clientX) => {
+      const r = root.getBoundingClientRect();
+      const tt = t0 + (((clientX - r.left) / r.width) * W - pad.l) / (W - pad.l - pad.r) * (t1 - t0);
+      let bi = 0;
+      for (let i = 1; i < tr.length; i++) if (Math.abs(tr[i].t - tt) < Math.abs(tr[bi].t - tt)) bi = i;
+      cursor.setAttribute("x1", x(tr[bi].t));
+      cursor.setAttribute("x2", x(tr[bi].t));
+      cursor.setAttribute("visibility", "visible");
+      tip.replaceChildren(`${secFmt.format(new Date(tr[bi].t))} — `, h("span", { class: "num" }, `$${money(ps[bi])}`), " · ", h("span", { class: tr[bi].buy ? "up" : "down" }, tr[bi].buy ? "شراء" : "بيع"));
+    };
+    let hideTimer;
+    const hide = () => {
+      cursor.setAttribute("visibility", "hidden");
+      tip.textContent = defaultTip;
+    };
+    root.addEventListener("pointerdown", (e) => scrub(e.clientX));
+    root.addEventListener("pointermove", (e) => (e.pointerType === "mouse" || e.buttons) && scrub(e.clientX));
+    root.addEventListener("pointerleave", (e) => e.pointerType === "mouse" && hide());
+    root.addEventListener("pointerup", (e) => {
+      if (e.pointerType === "mouse") return;
+      clearTimeout(hideTimer);
+      hideTimer = setTimeout(hide, 3000);
+    });
+
+    $("#chart-range").textContent = `$${money(Math.min(...ps), 1)} – $${money(Math.max(...ps), 1)}`;
+    const lastT = tr[tr.length - 1].t;
+    const perMin = live.trades.filter((k) => k.t > Date.now() - 60_000).length;
+    const ch = ((lastP - ps[0]) / ps[0]) * 100;
+    const stats = [
+      ["آخر صفقة", h("span", {}, secFmt.format(new Date(lastT)), " · ", h("span", { id: "tick-age" }, agoText(Date.now() - lastT)))],
+      ["صفقات آخر دقيقة", String(perMin)],
+      ["البث", live.open ? "متصل ●" : "غير متصل"],
+      [`التغير (${tr.length} صفقة)`, h("span", { class: ch >= 0 ? "up" : "down" }, signed(ch, "%", 3))],
+    ];
+    $("#chart-stats").replaceChildren(...stats.map(([k, v]) => h("div", {}, h("span", { class: "muted small" }, k), h("b", { class: "num" }, v))));
+  }
+
+  /** Trades table for the live view. */
+  function renderTradesTable() {
+    const c = state.settings.currency;
+    const f = live.factor[KLINE_SYMBOL] || 1;
+    const conv = state.histUnit === "oz" ? (p) => p * f : (p) => ((p * f) / OZ) * ITEM[state.histUnit].purity * rate(c);
+    const d = state.histUnit === "oz" ? 2 : curDigits(c);
+    $("#hist-head").replaceChildren(h("tr", {}, ...["الوقت", "السعر", "التغير", "الكمية (أونصة)", "النوع"].map((t) => h("th", {}, t))));
+    $("#hist-caption").textContent = "آخر الصفقات لحظة بلحظة (الأحدث أولاً) — كل صفقة شراء أو بيع تظهر فوراً";
+    const rows = live.trades.slice(-state.histRows - 1).reverse();
+    const body = $("#hist-body");
+    if (rows.length < 2) {
+      body.replaceChildren(h("tr", {}, h("td", { colspan: "5", class: "muted" }, live.tradesFailed && !live.open ? "البث المباشر غير متاح الآن" : "بانتظار الصفقات…")));
+      $("#hist-more").hidden = true;
+      return;
+    }
+    body.replaceChildren(
+      ...rows.slice(0, state.histRows).map((k, i) => {
+        const prev = rows[i + 1];
+        const diff = prev ? k.p - prev.p : 0;
+        const cls = diff > 0 ? "up" : diff < 0 ? "down" : "";
+        return h(
+          "tr",
+          {},
+          h("td", { class: "num" }, secFmt.format(new Date(k.t))),
+          h("td", { class: `num ${cls}` }, money(conv(k.p), d)),
+          h("td", { class: `num ${cls}` }, diff ? `${diff > 0 ? "▲" : "▼"} ${money(Math.abs(conv(k.p) - conv(prev.p)), d)}` : "—"),
+          h("td", { class: "num" }, fmtW.format(k.q)),
+          h("td", { class: k.buy ? "up" : "down" }, k.buy ? "شراء" : "بيع"),
+        );
+      }),
+    );
+    $("#hist-more").hidden = live.trades.length <= state.histRows;
   }
 
   /** Live-timeframe candles scaled to spot; xaus.com 5-minute samples as fallback. */
@@ -666,6 +840,8 @@
     "1w": { name: "أسبوع", candles: weeklyCandles, show: 52, label: (t) => monYearFmt.format(new Date(t * 1000)), tip: (t) => "أسبوع " + dateFmt.format(new Date(t * 1000)), row: dm },
   };
   function sourceNote(tf) {
+    if (tf === "tick")
+      return `كل صفقة على XAUT (كل وحدة = أونصة ذهب) في Binance لحظة حدوثها، معدّلة على السعر العالمي.${marketOpen() ? "" : " السوق العالمي مغلق الآن: الصفقات مستمرة على XAUT لكن السعر الرسمي ثابت على الإغلاق."}`;
     if (!LIVE_TF[tf]) return "السعر العالمي من xaus.com — حتى 5 سنوات.";
     if (!live.kl[tf]?.length) return LIVE_TF[tf].sec >= 300 ? "البث المباشر غير متاح الآن؛ الشموع من السعر العالمي كل 5 دقائق (آخر 48 ساعة)." : "";
     return `لحظي من تداول XAUT (كل وحدة = أونصة ذهب) على Binance، معدّل على السعر العالمي.${marketOpen() ? "" : " السوق العالمي مغلق الآن، فالحركة من تداول XAUT فقط والسعر الرسمي ثابت على الإغلاق."}`;
@@ -768,6 +944,7 @@
   function renderChart() {
     const box = $("#chart");
     if (!box.offsetParent && box.childElementCount) return; // hidden tab: render on show
+    if (state.tf === "tick") return renderTickChart();
     const tf = TF[state.tf];
     const all = tf.candles();
     const cs = all.slice(-tf.show);
@@ -903,6 +1080,8 @@
   }
 
   function renderHistoryTable() {
+    if (state.tf === "tick") return renderTradesTable();
+    $("#hist-head").replaceChildren(h("tr", {}, ...["الوقت", "افتتاح", "أعلى", "أدنى", "إغلاق", "التغير"].map((t) => h("th", {}, t))));
     const tf = TF[state.tf];
     const cs = tf.candles();
     const c = state.settings.currency;
@@ -952,7 +1131,7 @@
     }
     box.hidden = false;
     $("#tv-btn").textContent = "إخفاء شارت TradingView";
-    const interval = { "1s": "1", "1m": "1", "5m": "5", "15m": "15", "1h": "60", "4h": "240", "1d": "D", "1w": "W" }[state.tf];
+    const interval = { tick: "1", "1s": "1", "1m": "1", "5m": "5", "15m": "15", "1h": "60", "4h": "240", "1d": "D", "1w": "W" }[state.tf];
     const widget = h("div", { class: "tradingview-widget-container__widget", style: "height:100%;width:100%" });
     const s = document.createElement("script");
     s.src = "https://s3.tradingview.com/external-embedding/embed-widget-advanced-chart.js";
@@ -1861,6 +2040,7 @@
         renderChart();
         renderHistoryTable();
         if (state.tf === "1d" || state.tf === "1w") refreshHistory();
+        else if (state.tf === "tick") fetchTrades();
         else fetchKlines(state.tf);
       }),
     );
@@ -1882,8 +2062,15 @@
     connectLive();
     refreshAll(true);
     refreshHistory();
-    fetchKlines(state.tf, true);
+    if (state.tf === "tick") fetchTrades(true);
+    else fetchKlines(state.tf, true);
     setInterval(() => document.visibilityState === "visible" && LIVE_TF[state.tf] && fetchKlines(state.tf), 60_000);
+    // keep the "last trade … seconds ago" counter ticking
+    setInterval(() => {
+      const el = document.getElementById("tick-age");
+      const last = live.trades[live.trades.length - 1];
+      if (el && last) el.textContent = agoText(Date.now() - last.t);
+    }, 1000);
     loadConfig().then(() => {
       scheduleSync(); // push any changes made while offline
     });
@@ -1905,6 +2092,7 @@
       }
       connectLive();
       if (LIVE_TF[state.tf]) fetchKlines(state.tf, true);
+      if (state.tf === "tick") fetchTrades(true);
       pullState();
       const age = Date.now() - new Date(state.last?.fetchedAt || 0).getTime();
       if (age > REFRESH_MS - 5000) refreshAll();

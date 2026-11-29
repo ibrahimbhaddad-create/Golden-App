@@ -50,6 +50,11 @@ async function setup(browser, BASE, startTime, { ws = true, rest = true } = {}) 
   await ctx.route("https://data-api.binance.vision/**", async (route) => {
     if (!rest) return route.abort("connectionrefused");
     const u = new URL(route.request().url());
+    if (u.pathname.endsWith("/trades")) {
+      const now = await page.evaluate(() => Date.now()).catch(() => startTime.getTime());
+      const list = Array.from({ length: 200 }, (_, i) => ({ id: i, price: (3650 + Math.sin(i / 9) * 2).toFixed(2), qty: "0.05", time: now - (200 - i) * 3000, isBuyerMaker: i % 3 === 0 }));
+      return route.fulfill({ status: 200, contentType: "application/json", headers: { "access-control-allow-origin": "*" }, body: JSON.stringify(list) });
+    }
     const sec = SEC[u.searchParams.get("interval")];
     const now = await page.evaluate(() => Date.now()).catch(() => startTime.getTime());
     const end = Math.floor(now / 1000 / sec) * sec;
@@ -67,9 +72,9 @@ async function setup(browser, BASE, startTime, { ws = true, rest = true } = {}) 
     if (!ws) return s.close();
     server = s;
   });
-  const trade = async (sym, p) => {
+  const trade = async (sym, p, buy = true) => {
     const T = await page.evaluate(() => Date.now());
-    server?.send(JSON.stringify({ stream: sym.toLowerCase() + "@trade", data: { e: "trade", s: sym, p: String(p), q: "0.1", T } }));
+    server?.send(JSON.stringify({ stream: sym.toLowerCase() + "@trade", data: { e: "trade", s: sym, p: String(p), q: "0.1", T, m: !buy } }));
   };
   await page.goto(BASE);
   await page.waitForFunction(() => document.querySelector("#price-usd").textContent.includes("$"));
@@ -88,6 +93,8 @@ async function setup(browser, BASE, startTime, { ws = true, rest = true } = {}) 
     check(!!ws(), "app opened the Binance WebSocket");
     await trade("XAUTUSDT", 3655);
     await trade("PAXGUSDT", 3654);
+    await page.clock.runFor(700); // let the throttled render run
+    await page.waitForTimeout(100);
     await page.waitForFunction(() => document.querySelector("#status").dataset.state === "live", null, { timeout: 5000 }).catch(() => {});
     check((await page.locator("#status").innerText()).includes("مباشر"), "status shows «مباشر» once ticks arrive");
     const f = await page.evaluate(() => JSON.parse(localStorage.getItem("gold.factor")));
@@ -103,6 +110,24 @@ async function setup(browser, BASE, startTime, { ws = true, rest = true } = {}) 
     check(await page.evaluate(() => document.querySelector("#price-usd").className.includes("flash-up")), "price flashes green on an uptick");
     const g21 = toNum(await page.locator("#gold-grams .v").nth(2).innerText());
     check(near(g21, (up / OZ) * 0.875 * 3.75, 0.01), "karat prices follow the live price");
+
+    // tick-by-tick view (default)
+    check((await page.locator("#ranges [aria-selected=true]").getAttribute("data-tf")) === "tick", "«مباشر» tick view is the default");
+    await page.waitForFunction(() => document.querySelectorAll("#chart svg circle").length > 20, null, { timeout: 8000 });
+    check((await page.locator("#hist-head").innerText()).includes("النوع"), "trades table with buy/sell column");
+    const rows0 = await page.locator("#hist-body tr").count();
+    await page.clock.runFor(1200);
+    await trade("XAUTUSDT", 3640, false);
+    await page.clock.runFor(400);
+    await page.waitForTimeout(100);
+    const top = await page.locator("#hist-body tr").first().innerText();
+    check(/\d{1,2}:\d{2}:\d{2}/.test(top) && top.includes("بيع") && top.includes("▼"), `a new sell trade appears on top with seconds (${top.replace(/\s+/g, " ")})`);
+    check(rows0 >= 20 && (await page.locator("#chart svg circle[fill='#ef4444']").count()) > 0 && (await page.locator("#chart svg circle[fill='#22c55e']").count()) > 0, "chart dots coloured buy (green) / sell (red)");
+    check((await page.locator("#chart-stats").innerText()).includes("منذ"), "«last trade … seconds ago» counter");
+    await page.clock.runFor(3000);
+    await page.waitForTimeout(100);
+    check(/منذ [3-5] ث/.test(await page.locator("#tick-age").innerText()), `counter ticks every second (${await page.locator("#tick-age").innerText()})`);
+    await page.screenshot({ path: path.join(OUT, "live-tick.png"), fullPage: true });
 
     // seconds chart
     await page.click('#ranges [data-tf="1s"]');
@@ -176,7 +201,7 @@ async function setup(browser, BASE, startTime, { ws = true, rest = true } = {}) 
     await page.waitForTimeout(1500);
     check(["minute", "loading"].includes(await page.locator("#status").getAttribute("data-state")), "no stream: falls back to xaus.com updates");
     await page.click('#ranges [data-tf="1s"]');
-    await page.waitForTimeout(400);
+    await page.waitForFunction(() => document.querySelector("#chart").innerText.includes("غير متاح"), null, { timeout: 6000 }).catch(() => {});
     check((await page.locator("#chart").innerText()).includes("غير متاح"), "no stream: seconds chart says unavailable");
     await page.click('#ranges [data-tf="5m"]');
     await page.waitForTimeout(400);
