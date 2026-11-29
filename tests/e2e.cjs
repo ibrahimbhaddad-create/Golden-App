@@ -119,7 +119,9 @@ const server = http.createServer((req, res) => {
   check(["minute", "closed"].includes(await page.locator("#status").getAttribute("data-state")), `status without live stream: ${await page.locator("#status").innerText()}`);
 
   // timeframes
-  for (const [tf, min] of [["1h", 24], ["4h", 6], ["1d", 40], ["1w", 40]]) {
+  // 1h/4h fall back to xaus.com samples here (Binance is blocked in this test);
+  // xaus.com records nothing while the market is closed, so weekends have fewer.
+  for (const [tf, min] of [["1h", 4], ["4h", 2], ["1d", 40], ["1w", 40]]) {
     await page.click(`#ranges [data-tf="${tf}"]`);
     await page.waitForFunction(() => document.querySelectorAll("#chart svg line[stroke='#22c55e'], #chart svg line[stroke='#ef4444']").length > 0, null, { timeout: 15000 });
     const candles = await page.locator("#chart svg line[stroke='#22c55e'], #chart svg line[stroke='#ef4444']").count();

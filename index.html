@@ -73,6 +73,7 @@
           <span id="chart-range" class="muted num small"></span>
         </div>
         <div class="ranges" id="ranges" role="tablist" aria-label="الإطار الزمني">
+          <button data-tf="tick">مباشر ●</button>
           <button data-tf="1s">ثانية</button>
           <button data-tf="1m">دقيقة</button>
           <button data-tf="5m">5 دقائق</button>
@@ -98,7 +99,7 @@
         <p id="hist-caption" class="muted small"></p>
         <div class="table-wrap">
           <table class="hist">
-            <thead>
+            <thead id="hist-head">
               <tr><th>الوقت</th><th>افتتاح</th><th>أعلى</th><th>أدنى</th><th>إغلاق</th><th>التغير</th></tr>
             </thead>
             <tbody id="hist-body"></tbody>
